@@ -26,6 +26,8 @@ from sqlglot import Dialects, exp, parse_one
 from superset.exceptions import QueryClauseValidationException, SupersetParseError
 from superset.jinja_context import JinjaTemplateProcessor
 from superset.sql.parse import (
+    _check_functions_in_raw_sql,
+    _strip_sql_comments,
     CTASMethod,
     extract_tables_from_statement,
     JinjaSQLResult,
@@ -3411,3 +3413,126 @@ def test_backtick_fallback_logs_warning(caplog: pytest.LogCaptureFixture) -> Non
         record.levelname == "WARNING" and "MySQL dialect" in record.getMessage()
         for record in caplog.records
     )
+
+
+@pytest.mark.parametrize(
+    "sql,expected",
+    [
+        # Standard block comment stripped
+        ("SELECT /**/version()", "SELECT  version()"),
+        # Comment between function name and parens
+        ("SELECT version/**/()", "SELECT version ()"),
+        # Multi-word block comment
+        ("SELECT /* bypass */ version()", "SELECT   version()"),
+        # Line comment stripped
+        ("SELECT version() -- comment", "SELECT version()  "),
+        # String literals preserved
+        ("SELECT '/* not a comment */'", "SELECT '/* not a comment */'"),
+        # Double-quoted identifiers preserved
+        ('SELECT "/* also preserved */"', 'SELECT "/* also preserved */"'),
+        # MySQL execution comment – body preserved
+        ("SELECT /*!50000 version()*/", "SELECT  version() "),
+        ("SELECT /*!version()*/", "SELECT  version() "),
+        # Nested-looking patterns
+        ("SELECT /**/version/**/() FROM t", "SELECT  version () FROM t"),
+        # No comments – unchanged
+        ("SELECT 1", "SELECT 1"),
+    ],
+)
+def test_strip_sql_comments(sql: str, expected: str) -> None:
+    """
+    Verify ``_strip_sql_comments`` correctly strips block/line comments while
+    preserving string literals and MySQL execution comment bodies.
+    """
+    assert _strip_sql_comments(sql) == expected
+
+
+@pytest.mark.parametrize(
+    "raw_sql,functions,expected",
+    [
+        # Plain function call
+        ("SELECT version()", {"version"}, True),
+        # Comment between function name and parens
+        ("SELECT version/**/()", {"version"}, True),
+        # Comment before function name
+        ("SELECT /**/version()", {"version"}, True),
+        # Multiple comments around function call
+        ("SELECT /**/version/**/() FROM t", {"version"}, True),
+        # MySQL execution comment wrapping function call
+        ("SELECT /*!version()*/", {"version"}, True),
+        # MySQL versioned execution comment
+        ("SELECT /*!50000 version()*/", {"version"}, True),
+        # Function name inside a string literal – should NOT match
+        ("SELECT '/**/version()'", {"version"}, False),
+        # Allowed function – should not match
+        ("SELECT count(*) FROM t", {"version"}, False),
+        # Case insensitivity
+        ("SELECT VERSION/**/()", {"version"}, True),
+    ],
+)
+def test_check_functions_in_raw_sql(
+    raw_sql: str, functions: set[str], expected: bool
+) -> None:
+    """
+    Verify ``_check_functions_in_raw_sql`` detects disallowed functions in raw
+    SQL with inline-block comment bypass patterns.
+    """
+    assert _check_functions_in_raw_sql(raw_sql, functions) == expected
+
+
+@pytest.mark.parametrize(
+    "sql, engine, expected",
+    [
+        # Inline-block comment bypass: comment between function name and parens
+        ("SELECT version/**/()", "postgresql", True),
+        # Inline-block comment bypass: comment before function call
+        ("SELECT /**/version()", "postgresql", True),
+        # Multiple comments around the call
+        ("SELECT /**/version/**/() FROM t", "postgresql", True),
+        # MySQL execution comment bypass
+        ("SELECT /*!version()*/", "postgresql", True),
+        # Inline comment bypass with query_to_xml
+        ("SELECT query_to_xml/**/('SELECT 1')", "postgresql", True),
+        # Inline comment bypass with table_to_xml
+        ("SELECT table_to_xml/**/('t', true, true, '')", "postgresql", True),
+        # Inline comment bypass with table_to_xml_and_xmlschema
+        (
+            "SELECT table_to_xml_and_xmlschema/**/('t', true, true, '')",
+            "postgresql",
+            True,
+        ),
+        # Inline comment bypass with query_to_xml_and_xmlschema
+        (
+            "SELECT query_to_xml_and_xmlschema/**/('SELECT 1', true, true, '')",
+            "postgresql",
+            True,
+        ),
+        # Inline comment bypass with inet_server_addr
+        ("SELECT inet_server_addr/**/()", "postgresql", True),
+        # Inline comment bypass with inet_client_addr
+        ("SELECT inet_client_addr/**/()", "postgresql", True),
+        # Normal blocked function still detected (no bypass)
+        ("SELECT version()", "postgresql", True),
+        # Safe query not blocked
+        ("SELECT count(*) FROM my_table", "postgresql", False),
+        # Function name in string literal not blocked
+        ("SELECT 'version()' AS label", "postgresql", False),
+    ],
+)
+def test_check_functions_present_inline_block_bypass(
+    sql: str, engine: str, expected: bool
+) -> None:
+    """
+    Verify that ``SQLScript.check_functions_present`` catches inline-block
+    comment bypass patterns (e.g. ``version/**/()``).
+    """
+    functions = {
+        "version",
+        "query_to_xml",
+        "table_to_xml",
+        "table_to_xml_and_xmlschema",
+        "query_to_xml_and_xmlschema",
+        "inet_server_addr",
+        "inet_client_addr",
+    }
+    assert SQLScript(sql, engine).check_functions_present(functions) == expected

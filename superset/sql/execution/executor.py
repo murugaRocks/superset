@@ -59,6 +59,7 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import logging
+import re
 import time
 import uuid
 from datetime import datetime
@@ -75,7 +76,7 @@ from superset.exceptions import (
     SupersetTimeoutException,
 )
 from superset.extensions import cache_manager
-from superset.sql.parse import SQLScript
+from superset.sql.parse import _strip_sql_comments, SQLScript
 from superset.utils import core as utils
 
 if TYPE_CHECKING:
@@ -680,6 +681,12 @@ class SQLExecutor:
         """
         Check for disallowed SQL functions.
 
+        Two detection layers are used:
+        1. AST-rendered string matching on each statement.
+        2. Raw-SQL matching after stripping inline/block comments, which
+           catches bypass patterns such as ``version/**/()`` where a comment
+           prevents the parser from recognising the function call.
+
         :param script: Parsed SQL script
         :returns: Set of disallowed functions found, or None if none found
         """
@@ -691,14 +698,22 @@ class SQLExecutor:
         if not engine_disallowed:
             return None
 
-        # Check each statement for disallowed functions
+        # Check each statement for disallowed functions (AST-rendered)
         found = set()
         for statement in script.statements:
-            # Use the statement's AST to check for function calls
             statement_str = str(statement).upper()
             for func in engine_disallowed:
                 if func.upper() in statement_str:
                     found.add(func)
+
+        # Also check the raw SQL with comments stripped to catch bypass patterns.
+        # String literals are blanked out to avoid false positives.
+        stripped_sql = _strip_sql_comments(script._raw_sql)  # noqa: SLF001
+        blanked_sql = re.sub(r"'(?:[^'\\]|\\.)*'", "''", stripped_sql)
+        blanked_sql = re.sub(r'"(?:[^"\\]|\\.)*"', '""', blanked_sql).upper()
+        for func in engine_disallowed:
+            if re.search(rf"\b{re.escape(func.upper())}\s*\(", blanked_sql):
+                found.add(func)
 
         return found if found else None
 
