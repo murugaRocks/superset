@@ -53,6 +53,68 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+# Regex that matches (in order): single-quoted strings, double-quoted strings,
+# MySQL-style execution comments (/*!...*/), standard block comments (/*...*/),
+# and single-line comments (-- ...).
+_SQL_TOKEN_RE = re.compile(
+    r"""(?xs)
+    '(?:[^'\\]|\\.)*'           # single-quoted string literal
+    |"(?:[^"\\]|\\.)*"          # double-quoted identifier / string
+    |/\*![0-9]*\s*(.*?)\*/      # MySQL execution comment – group(1) = body
+    |/\*.*?\*/                  # standard block comment
+    |--[^\n]*                   # single-line comment
+    """,
+    re.DOTALL,
+)
+
+
+def _strip_sql_comments(sql: str) -> str:
+    """
+    Strip SQL comments while preserving string literals.
+
+    MySQL-style execution comments (``/*!...*/``) have their body preserved
+    because MySQL actually executes their content.  All other block comments
+    (``/*...*/``) and line comments (``-- ...``) are replaced with a single
+    space so that adjacent tokens remain separated.
+    """
+
+    def _replacer(match: re.Match[str]) -> str:
+        token = match.group(0)
+        # Preserve string literals as-is.
+        if token.startswith(("'", '"')):
+            return token
+        # MySQL execution comment – keep the body.
+        if token.startswith("/*!"):
+            body = match.group(1)
+            return f" {body} " if body else " "
+        # Regular block or line comment – replace with space.
+        return " "
+
+    return _SQL_TOKEN_RE.sub(_replacer, sql)
+
+
+def _check_functions_in_raw_sql(raw_sql: str, functions: set[str]) -> bool:
+    """
+    Check for disallowed function names in *raw* SQL after stripping comments.
+
+    This acts as a safety net for bypass patterns that fool the AST-based
+    check (e.g. ``version/**/()``).  The check looks for any disallowed
+    function name immediately followed by an opening parenthesis (with
+    optional whitespace).
+
+    String literals are blanked out so that function names appearing inside
+    quoted values do not trigger false positives.
+    """
+    stripped = _strip_sql_comments(raw_sql)
+    # Blank out string literals to avoid false positives.
+    blanked = re.sub(r"'(?:[^'\\]|\\.)*'", "''", stripped)
+    blanked = re.sub(r'"(?:[^"\\]|\\.)*"', '""', blanked)
+    blanked_upper = blanked.upper()
+    for func in functions:
+        if re.search(rf"\b{re.escape(func.upper())}\s*\(", blanked_upper):
+            return True
+    return False
+
 
 # mapping between DB engine specs and sqlglot dialects
 SQLGLOT_DIALECTS = {
@@ -1396,6 +1458,7 @@ class SQLScript:
     ):
         statement_class = self.special_engines.get(engine, SQLStatement)
         self.engine = engine
+        self._raw_sql = script
         self.statements = statement_class.split_script(script, engine)
 
     def format(self, comments: bool = True) -> str:
@@ -1475,13 +1538,23 @@ class SQLScript:
         """
         Check if any of the given functions are present in the script.
 
-        :param functions: List of functions to check for
+        Uses two detection layers:
+        1. AST-based: walks the parsed syntax tree for ``exp.Func`` nodes.
+        2. Raw-SQL-based: strips inline/block comments from the original SQL
+           text and searches for function-name patterns.  This catches bypass
+           attempts such as ``version/**/()`` where the comment prevents the
+           parser from recognising the function call.
+
+        :param functions: Set of function names to check for
         :return: True if any of the functions are present
         """
-        return any(
+        if any(
             statement.check_functions_present(functions)
             for statement in self.statements
-        )
+        ):
+            return True
+
+        return _check_functions_in_raw_sql(self._raw_sql, functions)
 
     def check_tables_present(self, tables: set[str]) -> bool:
         """
